@@ -1,6 +1,7 @@
 package fs
 
 import (
+	"encoding/binary"
 	"fmt"
 	"hash"
 	"io"
@@ -11,6 +12,14 @@ import (
 	"sync"
 
 	"github.com/pkg/xattr"
+)
+
+// Directory hash entry kinds. The kind is written before the path so a file and a
+// symlink at the same relative path cannot alias each other.
+const (
+	hashEntryDir     = byte(1)
+	hashEntrySymlink = byte(2)
+	hashEntryFile    = byte(3)
 )
 
 // boolTrueHashValue is used when we need to write something indicating a bool in the input.
@@ -210,27 +219,7 @@ func (hasher *PathHasher) hash(path string, store, read, timestamp bool) ([]byte
 		}
 		return h.Sum(nil), nil
 	} else if err == nil && info.IsDir() {
-		err = WalkMode(path, func(p string, entry fs.DirEntry) error {
-			if entry.Type()&fs.ModeSymlink == fs.ModeSymlink {
-				// Is a symlink, must verify that it's not absolute.
-				deref, err := os.Readlink(p)
-				if err != nil {
-					return err
-				}
-				if filepath.IsAbs(deref) {
-					log.Warning("Symlink %s has an absolute target %s, that will likely be broken later", p, deref)
-				}
-				// Deliberately do not attempt to read it. We will read the contents later since
-				// it is a link within the temp dir anyway, and if it's a link to a directory
-				// it can introduce a cycle.
-				// Just write something to the hash indicating that we found something here,
-				// otherwise rules might be marked as unchanged if they added additional symlinks.
-				h.Write(boolTrueHashValue)
-			} else if !entry.IsDir() {
-				return hasher.fileHash(h, p)
-			}
-			return nil
-		})
+		err = hasher.hashDir(h, path)
 	} else {
 		if timestamp {
 			err = hasher.timestampHash(h, path) // hash using the last modified timestamp instead
@@ -264,6 +253,69 @@ func (hasher *PathHasher) storeHash(path string, hash []byte) {
 			}
 		}
 	}
+}
+
+// hashDir hashes a directory tree. Each entry contributes its relative path, not just
+// its contents. moveOutput keeps the previous output when the hashes match, so a file
+// that moved inside an output directory (same bytes, new path) has to hash differently
+// or the old tree is left in place.
+func (hasher *PathHasher) hashDir(h hash.Hash, root string) error {
+	return WalkMode(root, func(p string, entry fs.DirEntry) error {
+		rel, err := filepath.Rel(root, p)
+		if err != nil {
+			return err
+		}
+		// Slash-separated so the hash does not depend on the OS separator.
+		rel = filepath.ToSlash(rel)
+		mode := entry.Type()
+		if mode&fs.ModeSymlink != 0 {
+			deref, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			if filepath.IsAbs(deref) {
+				log.Warning("Symlink %s has an absolute target %s, that will likely be broken later", p, deref)
+			}
+			// Don't follow the link. A link to a directory can cycle, and a link to a
+			// file in this tree is hashed when the walk reaches that file.
+			writeHashEntry(h, hashEntrySymlink, rel, filepath.ToSlash(deref))
+			return nil
+		}
+		if entry.IsDir() {
+			writeHashEntry(h, hashEntryDir, rel, "")
+			return nil
+		}
+		writeHashEntry(h, hashEntryFile, rel, "")
+		return hasher.hashFileContents(h, p)
+	})
+}
+
+// writeHashEntry writes a framed directory entry. Length prefixes stop a path from
+// running into the next field.
+func writeHashEntry(h hash.Hash, kind byte, rel, extra string) {
+	h.Write([]byte{kind})
+	writeLenPrefixed(h, []byte(rel))
+	if kind == hashEntrySymlink {
+		writeLenPrefixed(h, []byte(extra))
+	}
+}
+
+func writeLenPrefixed(h hash.Hash, b []byte) {
+	var buf [8]byte
+	binary.BigEndian.PutUint64(buf[:], uint64(len(b)))
+	h.Write(buf[:])
+	h.Write(b)
+}
+
+// hashFileContents writes a fixed-width digest of the file so its bytes cannot be
+// confused with the following path frame.
+func (hasher *PathHasher) hashFileContents(h hash.Hash, filename string) error {
+	inner := hasher.new()
+	if err := hasher.fileHash(inner, filename); err != nil {
+		return err
+	}
+	h.Write(inner.Sum(nil))
+	return nil
 }
 
 // Calculate the hash of a single file based on it's content

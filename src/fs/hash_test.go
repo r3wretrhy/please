@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -63,6 +64,73 @@ func TestHashConstructorSHA256(t *testing.T) {
 	b, err := h.Hash("src/fs/test_data/test_subfolder1/a.txt", false, false, false)
 	assert.NoError(t, err)
 	assert.Equal(t, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855", hex.EncodeToString(b))
+}
+
+// Same file bytes at different paths must not compare equal. Output directories are
+// replaced only when this hash changes, so a move inside the directory has to show up.
+func TestHashDirIncludesRelativePaths(t *testing.T) {
+	root := t.TempDir()
+	moved := filepath.Join(root, "moved")
+	other := filepath.Join(root, "other")
+	same := filepath.Join(root, "same")
+	for _, dir := range []string{
+		filepath.Join(moved, "dir1"),
+		filepath.Join(other, "dir2"),
+		filepath.Join(same, "dir1"),
+	} {
+		require.NoError(t, os.MkdirAll(dir, 0o755))
+	}
+	body := []byte("Hello, World!\n")
+	require.NoError(t, os.WriteFile(filepath.Join(moved, "dir1", "greeting.txt"), body, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(other, "dir2", "greeting.txt"), body, 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(same, "dir1", "greeting.txt"), body, 0o644))
+
+	h := NewPathHasher(".", false, sha1.New, "")
+	movedHash, err := h.Hash(moved, true, false, false)
+	require.NoError(t, err)
+	otherHash, err := h.Hash(other, true, false, false)
+	require.NoError(t, err)
+	sameHash, err := h.Hash(same, true, false, false)
+	require.NoError(t, err)
+
+	assert.NotEqual(t, movedHash, otherHash)
+	assert.Equal(t, movedHash, sameHash)
+}
+
+func TestHashDirSymlinkTarget(t *testing.T) {
+	root := t.TempDir()
+	left := filepath.Join(root, "left")
+	right := filepath.Join(root, "right")
+	require.NoError(t, os.MkdirAll(left, 0o755))
+	require.NoError(t, os.MkdirAll(right, 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(left, "file.txt"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(right, "file.txt"), []byte("x"), 0o644))
+	require.NoError(t, os.Symlink("file.txt", filepath.Join(left, "link")))
+	require.NoError(t, os.Symlink("missing", filepath.Join(right, "link")))
+
+	h := NewPathHasher(".", false, sha1.New, "")
+	leftHash, err := h.Hash(left, true, false, false)
+	require.NoError(t, err)
+	rightHash, err := h.Hash(right, true, false, false)
+	require.NoError(t, err)
+	assert.NotEqual(t, leftHash, rightHash)
+}
+
+func TestHashDirEmptySubdirectory(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "plain")
+	nested := filepath.Join(root, "nested")
+	require.NoError(t, os.MkdirAll(plain, 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(nested, "empty"), 0o755))
+	require.NoError(t, os.WriteFile(filepath.Join(plain, "file.txt"), []byte("x"), 0o644))
+	require.NoError(t, os.WriteFile(filepath.Join(nested, "file.txt"), []byte("x"), 0o644))
+
+	h := NewPathHasher(".", false, sha1.New, "")
+	plainHash, err := h.Hash(plain, true, false, false)
+	require.NoError(t, err)
+	nestedHash, err := h.Hash(nested, true, false, false)
+	require.NoError(t, err)
+	assert.NotEqual(t, plainHash, nestedHash)
 }
 
 func TestHashLastModified(t *testing.T) {
